@@ -2,6 +2,11 @@
 
 The launcher's versions (`launcher_version.h`). Each game shows its own version beside it.
 
+## Unreleased
+
+- The disc reader (`iso.cpp`) and the Guitar Hero importers build off Windows (POSIX file and system calls behind
+  `_WIN32`; the Windows code is unchanged), for a command line importer on Linux.
+
 ## 4.0.0
 
 - Guitar Hero: the imported games' bands in their songs and their guest artists on by default (GHWoRRecomp's
