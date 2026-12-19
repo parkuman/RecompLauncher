@@ -3,8 +3,14 @@
 
 #include "clonehero_import.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <winioctl.h>
+#else
+#include <sys/stat.h>
+#include <sys/sysinfo.h>
+#include <sys/sysmacros.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -70,6 +76,21 @@ std::string Utf8Of(const fs::path& p) {
 }
 
 fs::path PathOf(const std::string& utf8) { return fs::path(std::u8string(utf8.begin(), utf8.end())); }
+
+#ifndef _WIN32
+// The processor's name, as Windows' registry has it (ProcessorNameString): /proc/cpuinfo's first "model name".
+std::string ProcessorName() {
+  std::ifstream in("/proc/cpuinfo");
+  for (std::string line; std::getline(in, line);) {
+    if (!line.starts_with("model name")) continue;
+    const size_t colon = line.find(':');
+    if (colon == std::string::npos) break;
+    const size_t from = line.find_first_not_of(' ', colon + 1);
+    return from == std::string::npos ? std::string() : line.substr(from);
+  }
+  return {};
+}
+#endif
 
 std::wstring WideOf(std::string_view utf8) {
   if (utf8.empty()) return {};
@@ -1647,6 +1668,7 @@ void WriteWhole(const fs::path& path, const void* data, size_t size) {
     out.flush();
     if (!out) throw std::runtime_error("could not write " + Utf8Of(path));
   }
+#ifdef _WIN32
   for (int attempt = 0;; ++attempt) {
     DWORD error;
     {
@@ -1661,6 +1683,14 @@ void WriteWhole(const fs::path& path, const void* data, size_t size) {
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
+#else
+  // POSIX: rename replaces the file at once, open or not.
+  std::unique_lock lock(library_io, std::defer_lock);
+  if (path.filename() == L"library.txt") lock.lock();
+  std::error_code ec;
+  fs::rename(temp, path, ec);
+  if (ec) throw std::runtime_error("could not write " + Utf8Of(path) + " (" + ec.message() + ")");
+#endif
 }
 
 std::string OneLine(std::string s) {
@@ -2619,12 +2649,22 @@ void Find(const fs::path& root, std::vector<Work>& works, std::set<std::wstring>
          it.increment(ec)) {
       std::error_code e;
       // A junction or a link is not followed: it could lead back up.
+#ifdef _WIN32
       const DWORD attributes = GetFileAttributesW(it->path().c_str());
       if (attributes == INVALID_FILE_ATTRIBUTES) continue;
       if (attributes & FILE_ATTRIBUTE_DIRECTORY) {
         if (only.empty() && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) pending.push_back(it->path());
         continue;
       }
+#else
+      // POSIX: a link to a folder is not followed either; a link to a file is read as the file.
+      const fs::file_status link = it->symlink_status(e);
+      if (e) continue;
+      if (fs::is_symlink(link) ? fs::is_directory(it->path(), e) : fs::is_directory(link)) {
+        if (only.empty() && !fs::is_symlink(link)) pending.push_back(it->path());
+        continue;
+      }
+#endif
       const std::string name = LowerAscii(Utf8Of(it->path().filename()));
       if (!only.empty() && PathKey(only) != PathKey(dir) && PathKey(it->path()) != PathKey(only)) continue;
       if (name.size() > 4 && name.substr(name.size() - 4) == ".sng") {
@@ -2868,10 +2908,19 @@ namespace {
 
 unsigned DrumWorkers() {
   const unsigned typical = std::clamp(HardwareThreads() / 2, 1u, 6u);
+#ifdef _WIN32
   MEMORYSTATUSEX memory{};
   memory.dwLength = sizeof memory;
   if (!GlobalMemoryStatusEx(&memory)) return 1;
   return std::min(typical, unsigned(std::clamp(memory.ullAvailPhys / (300ull << 20), 1ull, 6ull)));
+#else
+  // POSIX: the memory free now and what the kernel can give back at once (its caches), as Windows' "available".
+  struct sysinfo memory{};
+  if (sysinfo(&memory) != 0) return 1;
+  const unsigned long long available =
+      (unsigned long long)(memory.freeram + memory.bufferram) * memory.mem_unit;
+  return std::min(typical, unsigned(std::clamp(available / (300ull << 20), 1ull, 6ull)));
+#endif
 }
 
 std::optional<Work> FindSong(const Block& block, const std::atomic<bool>* cancel) {
@@ -2959,12 +3008,16 @@ void SummarizeSongs(const std::vector<Work>& works, const std::vector<const Bloc
 // What the kept rates are of: the processor, the graphics card the AI runs on and the detectors.
 std::string DrumRatesKey() {
   std::string processor;
+#ifdef _WIN32
   wchar_t name[128] = {};
   DWORD size = sizeof name;
   if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString",
                    RRF_RT_REG_SZ, nullptr, name, &size) == ERROR_SUCCESS) {
     processor = Plain(NarrowOf(name));
   }
+#else
+  processor = Plain(ProcessorName());
+#endif
   return OneLine(processor + ", " + std::to_string(HardwareThreads()) + " threads; " + DrumAiAdapter() + "; plain " +
                  std::to_string(kDrumHitsVersion) + ", ai " + std::to_string(kDrumHitsAiVersion));
 }
@@ -3084,6 +3137,23 @@ struct Drive {
 
 Drive DriveOf(const fs::path& dir) {
   Drive d;
+#ifndef _WIN32
+  // POSIX: the file system's device number for the key, and its disk's "rotational" in sysfs (a partition's is its
+  // disk's, one folder up).
+  struct stat st{};
+  if (::stat(dir.c_str(), &st) != 0) return d;
+  d.key = Hex16(uint64_t(st.st_dev)).substr(8);
+  const fs::path block = fs::path("/sys/dev/block") / (std::to_string(major(st.st_dev)) + ":" +
+                                                         std::to_string(minor(st.st_dev)));
+  for (const fs::path& queue : {block / "queue" / "rotational", block / ".." / "queue" / "rotational"}) {
+    std::ifstream in(queue);
+    int rotational = 0;
+    if (in >> rotational) {
+      d.spinning = rotational != 0;
+      break;
+    }
+  }
+#else
   wchar_t volume[MAX_PATH] = {};
   if (!GetVolumePathNameW(dir.c_str(), volume, MAX_PATH)) return d;
   DWORD serial = 0;
@@ -3105,18 +3175,23 @@ Drive DriveOf(const fs::path& dir) {
       CloseHandle(h);
     }
   }
+#endif
   return d;
 }
 
 // What the kept rates are of: the processor and its threads.
 std::string ScanRatesKey() {
   std::string processor;
+#ifdef _WIN32
   wchar_t name[128] = {};
   DWORD size = sizeof name;
   if (RegGetValueW(HKEY_LOCAL_MACHINE, L"HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", L"ProcessorNameString",
                    RRF_RT_REG_SZ, nullptr, name, &size) == ERROR_SUCCESS) {
     processor = Plain(NarrowOf(name));
   }
+#else
+  processor = Plain(ProcessorName());
+#endif
   return OneLine(processor + ", " + std::to_string(HardwareThreads()) + " threads");
 }
 
